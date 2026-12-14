@@ -17,7 +17,12 @@ class VulnAnalysisTask:
     max_iteration: Optional[int] = 10
     model: Optional[str] = "deepseek-v4.1-flash-itkk"
     ast_cache: Optional[str] = None
-    nvd_cache: Optional[str] = None 
+    nvd_cache: Optional[str] = None
+    # Exact cves/<CVE-ID>/ directory exposed to the query-generation agent.
+    # The QLCoder project root, dataset labels, and evaluator remain outside it.
+    cve_workspace_path: Optional[str] = None
+    # Controller-owned directory for policies and hidden evaluation artifacts.
+    controller_private_dir: Optional[str] = None
 
 @dataclass
 class IterationResult:

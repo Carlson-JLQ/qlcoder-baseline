@@ -11,7 +11,7 @@ import logging
 import time
 import shutil
 from typing import Dict, List, Optional, Union, Any
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from query_subagents_evaluation import EvaluationCalculator
@@ -48,10 +48,10 @@ class QLAgentIterative:
         self.backend = create_backend(agent_type, model, self.logger, ablation_mode=ablation_mode)
         self.iteration_results = []
 
-    def setup_logging(self, output_dir: str):
-        """Setup detailed logging for debugging"""
+    def setup_logging(self, private_output_dir: str):
+        """Set up controller/evaluator logs outside the agent workspace."""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        log_file = os.path.join(output_dir, f"iterative_vuln_analysis_{timestamp}.log")
+        log_file = os.path.join(private_output_dir, f"iterative_vuln_analysis_{timestamp}.log")
 
         logging.basicConfig(
             level=logging.DEBUG,
@@ -59,7 +59,8 @@ class QLAgentIterative:
             handlers=[
                 logging.FileHandler(log_file),
                 logging.StreamHandler(sys.stdout)
-            ]
+            ],
+            force=True,
         )
         self.logger = logging.getLogger(__name__)
         self.logger.info(f"Log file: {log_file}")
@@ -125,6 +126,25 @@ class QLAgentIterative:
         dir_name = f"ql_agent_{task.cve_id or 'unknown'}_{timestamp}_{task.max_iteration}-iterations_{task.model}_{self.backend.ablation_mode}"
         self.temp_dir = os.path.join(output_base, dir_name)
         os.makedirs(self.temp_dir, exist_ok=True)
+
+        # Keep hidden labels and detailed evaluator evidence outside output/.
+        # The query-generation agent is rooted in results/ and must not be able
+        # to inspect this controller-only directory.
+        private_root = os.environ.get(
+            "QLCODER_PRIVATE_EVAL_ROOT",
+            os.path.join(self.working_dir, ".qlcoder_private_evaluation"),
+        )
+        self.private_eval_dir = os.path.join(private_root, dir_name)
+        os.makedirs(self.private_eval_dir, mode=0o700, exist_ok=True)
+        os.chmod(self.private_eval_dir, 0o700)
+
+        enforce_isolation = os.environ.get("QLCODER_ENFORCE_AGENT_ISOLATION", "1") != "0"
+        if enforce_isolation and not self.backend.isolates_workspace_reads:
+            raise RuntimeError(
+                f"The {type(self.backend).__name__} backend does not enforce workspace read "
+                "isolation. Refusing a hidden-ground-truth evaluation run. Set "
+                "QLCODER_ENFORCE_AGENT_ISOLATION=0 only for legacy, non-blind runs."
+            )
         
         # Create collection name for ChromaDB if caching is enabled
         collection_name = None
@@ -140,10 +160,12 @@ class QLAgentIterative:
             output_dir = os.path.join(self.temp_dir, "results")
             self.output_dir = output_dir
             os.makedirs(output_dir, exist_ok=True)
-            self.setup_logging(output_dir)
+            self.setup_logging(self.private_eval_dir)
 
             # Update task with the actual working directory that will be used
             task.working_dir = os.path.abspath(output_dir)
+            task.cve_workspace_path = self._resolve_agent_cve_workspace(task)
+            task.controller_private_dir = self.private_eval_dir
             qlpack_source = os.path.join(QL_CODER_ROOT_DIR, "qlpack.yml")
             qlpack_dest = os.path.join(output_dir, "qlpack.yml")
             shutil.copy2(qlpack_source, qlpack_dest)
@@ -184,6 +206,9 @@ class QLAgentIterative:
                 "success": final_result["success"],
                 "analysis_dir": self.temp_dir,
                 "output_dir": output_dir,
+                # Returned only to the controller/CLI.  This field is not
+                # serialized into the agent-visible run metadata.
+                "private_evaluation_dir": self.private_eval_dir,
                 "phase1_output": phase1_result["output"],
                 "phase2_output": phase2_result["output"],
                 "phase3_iterations": self.iteration_results,
@@ -203,9 +228,37 @@ class QLAgentIterative:
             
         except Exception as e:
             self.logger.error(f"Iterative analysis failed: {e}")
-            return {"success": False, "error": str(e), "analysis_dir": self.temp_dir}
+            return {
+                "success": False,
+                "error": str(e),
+                "analysis_dir": self.temp_dir,
+                "private_evaluation_dir": self.private_eval_dir,
+            }
         finally:
             await self.cleanup_mcp_servers()
+
+    def _resolve_agent_cve_workspace(self, task: VulnAnalysisTask) -> str:
+        """Return only the current ``cves/<CVE-ID>`` directory for the agent."""
+        if not task.cve_id:
+            raise RuntimeError("A CVE ID is required to expose a CVE workspace.")
+        cves_root = os.path.realpath(CVES_PATH)
+        cve_workspace = os.path.realpath(os.path.join(cves_root, task.cve_id))
+        vuln_db = os.path.realpath(task.vuln_db_path)
+        fixed_db = os.path.realpath(task.fixed_db_path)
+
+        if (
+            os.path.commonpath([cves_root, cve_workspace]) != cves_root
+            or os.path.dirname(vuln_db) != cve_workspace
+            or os.path.dirname(fixed_db) != cve_workspace
+            or not os.path.isdir(cve_workspace)
+        ):
+            raise RuntimeError(
+                "Refusing to expose a broad or mismatched source directory. "
+                "Both databases must be direct children of cves/<CVE-ID>."
+            )
+
+        self.logger.info("Agent-readable CVE workspace: %s", cve_workspace)
+        return cve_workspace
     
     async def _run_setup_phases(self, task: VulnAnalysisTask, config_path: str,
                                output_dir: str, use_cache: bool, collection_name: str) -> tuple:
@@ -489,7 +542,8 @@ class QLAgentIterative:
                     cve_id=task.cve_id,
                     iteration_number=iteration,
                     output_dir=output_dir,
-                    logger=self.logger
+                    logger=self.logger,
+                    private_output_dir=self.private_eval_dir,
                 )
                 iteration_result.execution_summary = execution_summary
                 iteration_result.vulnerable_results = vuln_eval.num_results if vuln_eval else 0
@@ -503,6 +557,21 @@ class QLAgentIterative:
                 iteration_result.fixed_num_results = fixed_eval.num_results if fixed_eval else 0
                 iteration_result.vuln_eval_result = vuln_eval if vuln_eval else None
                 iteration_result.fixed_eval_result = fixed_eval if fixed_eval else None
+
+                private_evaluation_path = os.path.join(
+                    self.private_eval_dir,
+                    f"evaluation_iter_{iteration}.json",
+                )
+                with open(private_evaluation_path, "w") as f:
+                    json.dump(
+                        {
+                            "iteration": iteration,
+                            "vulnerable": asdict(vuln_eval),
+                            "fixed": asdict(fixed_eval),
+                        },
+                        f,
+                        indent=2,
+                    )
                 
                 # Save execution results 
                 execution_path = os.path.join(output_dir, f"execution_iter_{iteration}.txt")
@@ -550,162 +619,63 @@ class QLAgentIterative:
         return success
     
     def _generate_feedback(self, iteration_result: IterationResult, task: VulnAnalysisTask) -> str:
-        """Generate concise feedback for next iteration"""
-        
+        """Generate agent-visible feedback without hidden target identities."""
+
         feedback = [f"## Iteration {iteration_result.iteration_number} Results"]
-        
-        # Always include the previous query contents for reference
+
         if iteration_result.query_path and os.path.exists(iteration_result.query_path):
             try:
-                with open(iteration_result.query_path, 'r') as f:
+                with open(iteration_result.query_path, "r") as f:
                     query_contents = f.read()
-                feedback.append(f"\n## Previous Query (Iteration {iteration_result.iteration_number})")
-                feedback.append("```ql")
-                feedback.append(query_contents)
-                feedback.append("```")
+                feedback.extend([
+                    f"\n## Previous Query (Iteration {iteration_result.iteration_number})",
+                    "```ql",
+                    query_contents,
+                    "```",
+                ])
             except Exception as e:
                 feedback.append(f"\nCould not read previous query: {e}")
-        
-        # Handle different error/result scenarios
+
         if iteration_result.error:
-            feedback.append(f"\nError in iteration {iteration_result.iteration_number}: {iteration_result.error}")
-            
-            # Still include compilation details if available (for compilation failures)
+            feedback.append(
+                f"\nError in iteration {iteration_result.iteration_number}: "
+                f"{iteration_result.error}"
+            )
             if iteration_result.compilation_summary:
-                feedback.append("\n## Compilation Details")
-                feedback.append(iteration_result.compilation_summary)
-                
-            # Still include execution details if available  
+                feedback.extend(["\n## Compilation Details", iteration_result.compilation_summary])
             if iteration_result.execution_summary:
-                feedback.append("\n## Execution Details")
-                feedback.append(iteration_result.execution_summary)
-        
+                feedback.extend(["\n## Execution Details", iteration_result.execution_summary])
         elif not iteration_result.compilation_summary:
-            feedback.append(f"\nNo compilation attempted in iteration {iteration_result.iteration_number}")
-        
+            feedback.append(
+                f"\nNo compilation attempted in iteration {iteration_result.iteration_number}"
+            )
         else:
-            # Normal case - include compilation and execution summaries
-            feedback.append("\n## Compilation Results")
-            feedback.append(iteration_result.compilation_summary)
-            
+            feedback.extend(["\n## Compilation Results", iteration_result.compilation_summary])
             if iteration_result.execution_summary:
-                feedback.append("\n## Execution Results")
-                feedback.append(iteration_result.execution_summary)
-        
-        # Add detailed evaluation-based feedback with SARIF analysis
-        if iteration_result.compilation_successful and iteration_result.vuln_eval_result is not None:
-            feedback.append("\n## Detailed Evaluation Analysis")
-            
-            vuln_eval = iteration_result.vuln_eval_result
-            fixed_eval = iteration_result.fixed_eval_result
-            
-            # Coverage summary
-            total_methods = vuln_eval.total_fixed_methods
-            hit_methods = vuln_eval.num_tp_methods
-            total_files = vuln_eval.total_fixed_files
-            hit_files = vuln_eval.num_tp_files
-            
-            # Calculate accurate coverage based on target methods actually hit
-            target_methods_set = set(vuln_eval.fixed_methods)
-            hit_methods_set = set(vuln_eval.hit_methods)
-            successfully_targeted_count = len(target_methods_set.intersection(hit_methods_set))
-            
-            target_files_set = set(vuln_eval.fixed_files)  
-            hit_files_set = set(vuln_eval.hit_files)
-            successfully_targeted_files_count = len(target_files_set.intersection(hit_files_set))
-            
-            feedback.append(f"\n**Method Coverage**: {successfully_targeted_count}/{total_methods} target methods")
-            feedback.append(f"**File Coverage**: {successfully_targeted_files_count}/{total_files} target files")
-     
-            # Show target files that were successfully hit (intersection only)
-            target_files_hit = list(target_files_set.intersection(hit_files_set))
-            if target_files_hit:
-                feedback.append("\n**Successfully targeted files**:")
-                for file_path in target_files_hit[:3]:
-                    file_name = file_path.split('/')[-1] if '/' in file_path else file_path
-                    feedback.append(f"   - {file_name}")
-                if len(target_files_hit) > 3:
-                    feedback.append(f"   ... and {len(target_files_hit) - 3} more")
-            
-            # Show files that were missed
-            if vuln_eval.missed_files:
-                feedback.append("\n**Missed target files**:")
-                for file_path in vuln_eval.missed_files[:3]:
-                    file_name = file_path.split('/')[-1] if '/' in file_path else file_path
-                    feedback.append(f"   - {file_name}")
-                if len(vuln_eval.missed_files) > 3:
-                    feedback.append(f"   ... and {len(vuln_eval.missed_files) - 3} more")
-     
-            # Show target methods that were successfully hit (intersection of hit_methods with fixed_methods)
-            target_methods_set = set(vuln_eval.fixed_methods)
-            hit_methods_set = set(vuln_eval.hit_methods)
-            successfully_targeted = list(target_methods_set.intersection(hit_methods_set))
-            
-            if successfully_targeted:
-                feedback.append("\n**Successfully targeted methods**:")
-                for method in successfully_targeted[:5]:
-                    method_name = method.split(':')[-1]
-                    feedback.append(f"   - {method_name}")
-                if len(successfully_targeted) > 5:
-                    feedback.append(f"   ... and {len(successfully_targeted) - 5} more")
- 
-            
-            # Show methods that were missed
-            if vuln_eval.missed_methods:
-                feedback.append("\n**Missed target methods (focus on these)**:")
-                for method in vuln_eval.missed_methods[:5]:
-                    method_name = method.split(':')[-1]
-                    feedback.append(f"   - {method_name}")
-                if len(vuln_eval.missed_methods) > 5:
-                    feedback.append(f"   ... and {len(vuln_eval.missed_methods) - 5} more")
-            
-            # Show false positives in fixed version (target methods hit in fixed version)
-            if fixed_eval and fixed_eval.hit_methods:
-                # False positives are TARGET methods that are still hit in the fixed version
-                target_methods_set = set(vuln_eval.fixed_methods)
-                fixed_hit_methods_set = set(fixed_eval.hit_methods)
-                false_positives = list(target_methods_set.intersection(fixed_hit_methods_set))
-                
-                if false_positives:
-                    feedback.append("\n**False positives (hit in fixed version)**:")
-                    for method in false_positives[:5]:
-                        method_name = method.split(':')[-1]
-                        feedback.append(f"   - {method_name}")
-                    if len(false_positives) > 5:
-                        feedback.append(f"   ... and {len(false_positives) - 5} more")
-            
-            # Evaluation summary  
-            feedback.append(f"\n**Evaluation Summary**:")
-            feedback.append(f"- Vulnerable DB File Recall: {vuln_eval.recall_file}")
-            feedback.append(f"- Fixed DB File Recall: {fixed_eval.recall_file if fixed_eval else False}")
-            feedback.append(f"- Vulnerable DB Method Recall: {vuln_eval.recall_method}")
-            feedback.append(f"- Fixed DB Method Recall: {fixed_eval.recall_method if fixed_eval else False}")
-            feedback.append(f"- Total Query Results: Vulnerable={vuln_eval.num_results}, Fixed={fixed_eval.num_results if fixed_eval else 0}")
-            feedback.append(f"- Code Flow Paths: Vulnerable={vuln_eval.num_paths}, Fixed={fixed_eval.num_paths if fixed_eval else 0}")
-        
+                feedback.extend(["\n## Execution Results", iteration_result.execution_summary])
+
         feedback.append("\n## Next Steps")
-        feedback.append("We want vulnerable DB method recall and we don't want fixed DB method recall!")
         if not iteration_result.compilation_successful:
             feedback.append("**Priority**: Fix compilation errors in the query.")
-        elif iteration_result.compilation_successful and iteration_result.vuln_eval_result:
-            # Use file and method level information for better guidance
-            vuln_eval = iteration_result.vuln_eval_result
-            fixed_eval = iteration_result.fixed_eval_result
-            
-            if not vuln_eval.recall_file:
-                feedback.append("**Priority**: Improve file targeting - query is not hitting any target files. Focus on the missed files listed above.")
-            elif vuln_eval.recall_file and not vuln_eval.recall_method:
-                feedback.append("**Priority**: Improve method targeting - query hits target files but misses methods. Focus on the missed methods listed above.")
-            elif fixed_eval and fixed_eval.recall_method:
-                feedback.append("**Priority**: Reduce false positives by adding more specific conditions to avoid hitting the methods listed above.")
-            elif len(vuln_eval.hit_methods) < vuln_eval.total_fixed_methods:
-                feedback.append("**Priority**: Expand coverage to hit more of the missed vulnerable methods.")
-            else:
-                feedback.append("**Success**: Query successfully targets all vulnerable methods without false positives.")
+        elif iteration_result.vuln_num_results == 0:
+            feedback.append(
+                "**Priority**: Inspect source, sink, and propagation predicates; "
+                "the vulnerable database produced no results."
+            )
+        elif iteration_result.fixed_num_results > 0:
+            feedback.append(
+                "**Priority**: Refine the vulnerability semantics or version discriminator; "
+                "the fixed database still produces results."
+            )
+        elif not self._is_iteration_successful(iteration_result):
+            feedback.append(
+                "**Priority**: The hidden evaluator rejected this candidate. Inspect the "
+                "candidate's own SARIF paths and predicate behavior; no target labels are exposed."
+            )
         else:
-            feedback.append("**Priority**: Improve targeting to hit the actual vulnerable methods.")
-        
-        return "\n".join(feedback) 
+            feedback.append("**Success**: The candidate passed the hidden evaluator.")
+
+        return "\n".join(feedback)
     
     def _update_metrics_with_query(self, output_dir: str, iteration: int, query_path: str):
         """Update the phase 3 iteration metrics file with query information"""
@@ -1045,6 +1015,7 @@ class QLAgentIterativeCLI:
         if result["success"]:
             print("Iterative analysis completed successfully!")
             print(f"Results: {result.get('output_dir')}")
+            print(f"Private evaluation: {result.get('private_evaluation_dir')}")
             print(f"Total iterations: {result['total_iterations']}")
             if result.get("final_query"):
                 print(f"Final query: {result['final_query']}")
@@ -1053,6 +1024,7 @@ class QLAgentIterativeCLI:
             print("Iterative analysis failed!")
             print(f"Error: {result.get('error')}")
             print(f"Completed iterations: {result.get('total_iterations', 0)}")
+            print(f"Private evaluation: {result.get('private_evaluation_dir')}")
             return False
 
 

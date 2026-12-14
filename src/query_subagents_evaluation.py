@@ -247,12 +247,22 @@ class QueryExecutionSubagent:
 class EvaluationCalculator:
     """Calculate detailed evaluation metrics using evaluation.py logic"""
     
-    def __init__(self, cve_id: str, logger: Optional[logging.Logger] = None):
+    def __init__(
+        self,
+        cve_id: str,
+        logger: Optional[logging.Logger] = None,
+        private_output_dir: Optional[str] = None,
+    ):
         self.cve_id = cve_id
         self.logger = logger or logging.getLogger(__name__)
+        self.private_output_dir = private_output_dir or tempfile.mkdtemp(
+            prefix="qlcoder-private-eval-"
+        )
     
     def evaluate_sarif_result(self, sarif_path: str, database_path: str) -> EvaluationResult:
         """Evaluate SARIF results using QueryEvaluator from evaluation.py - simplified approach"""
+        found_methods = set()
+        found_files = set()
         try:
             try:
                 from src.evaluation import QueryEvaluator
@@ -260,7 +270,11 @@ class EvaluationCalculator:
                 from evaluation import QueryEvaluator
             
             # Create temporary output path for evaluator
-            temp_output = sarif_path.replace('.sarif', '_eval.json')
+            os.makedirs(self.private_output_dir, mode=0o700, exist_ok=True)
+            temp_output = os.path.join(
+                self.private_output_dir,
+                f"{Path(sarif_path).stem}_eval.json",
+            )
             
             # Initialize evaluator (same as evaluation.py does)
             evaluator = QueryEvaluator(
@@ -297,9 +311,6 @@ class EvaluationCalculator:
                     sarif_data = json.load(f)
                 
                 self.logger.info("=== SARIF ANALYSIS ===")
-                found_methods = set()
-                found_files = set()
-                
                 # Extract methods from code flows
                 for result_id, result_obj, code_flow in evaluator._iter_code_flows(sarif_data):
                     passing_methods = evaluator._extract_code_flow_passing_methods(code_flow, database_path)
@@ -610,11 +621,16 @@ class CompilationSubagent:
 class ParallelQueryExecutor:
     """Run queries on both databases with detailed evaluation"""
     
-    def __init__(self, cve_id: str, logger: Optional[logging.Logger] = None):
+    def __init__(
+        self,
+        cve_id: str,
+        logger: Optional[logging.Logger] = None,
+        private_output_dir: Optional[str] = None,
+    ):
         self.cve_id = cve_id
         self.logger = logger or logging.getLogger(__name__)
         self.subagent = QueryExecutionSubagent(logger)
-        self.evaluator = EvaluationCalculator(cve_id, logger)
+        self.evaluator = EvaluationCalculator(cve_id, logger, private_output_dir)
     
     async def run_and_get_evaluation_results(
         self,
@@ -672,7 +688,12 @@ class ParallelQueryExecutor:
         fixed_eval: EvaluationResult,
         iteration_number: int
     ) -> str:
-        """Generate detailed evaluation summary"""
+        """Generate a summary safe to expose to the query-generation agent.
+
+        Exact targets, recall, coverage, and target intersections are hidden
+        evaluator state. Exposing them here would leak labels into both the
+        next prompt and the agent-visible results directory.
+        """
         
         lines = [f"## Query Evaluation Summary (Iteration {iteration_number})"]
         # Execution status
@@ -686,54 +707,17 @@ class ParallelQueryExecutor:
         
         # Basic result counts
         lines.append(f"Results: Vulnerable={vuln_result.num_results}, Fixed={fixed_result.num_results}")
-        
-        # Detailed evaluation metrics
-        lines.append(f"Method Recall: Vulnerable={vuln_eval.recall_method}, Fixed={fixed_eval.recall_method}")
-        lines.append(f"True Positive Methods: Vulnerable={vuln_eval.num_tp_methods}, Fixed={fixed_eval.num_tp_methods}")
-        # Show coverage based on target methods actually hit (consistent with display below)
-        target_methods_set = set(vuln_eval.fixed_methods) if hasattr(vuln_eval, 'fixed_methods') else set()
-        hit_methods_set = set(vuln_eval.hit_methods) if vuln_eval.hit_methods else set()
-        actual_target_hit_count = len(target_methods_set.intersection(hit_methods_set))
-        lines.append(f"Coverage: {actual_target_hit_count}/{vuln_eval.total_fixed_methods} target methods")
-        
-        # Success assessment
-        if vuln_eval.recall_method and not fixed_eval.recall_method:
-            lines.append("EXCELLENT: Query hits target methods in vulnerable version only")
-        elif vuln_eval.recall_method and fixed_eval.recall_method:
-            lines.append("PARTIAL: Query hits targets but has false positives in fixed version")
-        elif not vuln_eval.recall_method:
-            lines.append("MISS: Query does not hit any target vulnerable methods")
-        
-        # Hit method details with locations - only show TARGET methods that were hit
-        target_methods_set = set(vuln_eval.fixed_methods) if hasattr(vuln_eval, 'fixed_methods') else set()
-        hit_methods_set = set(vuln_eval.hit_methods) if vuln_eval.hit_methods else set()
-        successfully_targeted = list(target_methods_set.intersection(hit_methods_set))
-        lines.append("Method location format is path/to/hit/file.java:Class:Method") 
-        if successfully_targeted:
-            lines.append("Successfully targeted methods:")
-            for method in successfully_targeted:
-                lines.append(f"  - {method}")
-                 
-        if vuln_eval.missed_methods:
-            lines.append("Missed target methods:")
-            for method in vuln_eval.missed_methods:
-                # Show full method path for better context
-                method_name = method
-                lines.append(f"  - {method_name}")
-        
-        # False positives in fixed version - only show TARGET methods hit in fixed version
-        if fixed_eval.recall_method and fixed_eval.hit_methods:
-            # False positives = target methods that are still hit in the fixed version
-            target_methods_set = set(vuln_eval.fixed_methods) if hasattr(vuln_eval, 'fixed_methods') else set()
-            fixed_hit_methods_set = set(fixed_eval.hit_methods)
-            false_positives = list(target_methods_set.intersection(fixed_hit_methods_set))
-            
-            if false_positives:
-                lines.append("False positives (hits in fixed version):")
-                for method in false_positives[:3]:
-                    lines.append(f"  - {method}")
-        
-        
+
+        hidden_passed = vuln_eval.num_tp_methods > 0 and not fixed_eval.recall_method
+        lines.append(f"Hidden evaluator verdict: {'PASS' if hidden_passed else 'FAIL'}")
+        if hidden_passed:
+            lines.append("The candidate satisfies the hidden evaluation criteria.")
+        else:
+            lines.append(
+                "The candidate did not satisfy the hidden evaluation criteria. "
+                "Inspect its reported paths and refine the query from vulnerability semantics."
+            )
+
         return "\n".join(lines)
 
 
@@ -745,14 +729,15 @@ async def run_query_with_evaluation_results(
     cve_id: str,
     iteration_number: int = 1,
     output_dir: Optional[str] = None,
-    logger: Optional[logging.Logger] = None
+    logger: Optional[logging.Logger] = None,
+    private_output_dir: Optional[str] = None,
 ) -> tuple[str, EvaluationResult, EvaluationResult, bool]:
     """Run query and return detailed evaluation results"""
     
     if logger is None:
         logger = logging.getLogger(__name__)
     
-    executor = ParallelQueryExecutor(cve_id, logger)
+    executor = ParallelQueryExecutor(cve_id, logger, private_output_dir)
     
     return await executor.run_and_get_evaluation_results(
         query_path, vuln_db_path, fixed_db_path, iteration_number, output_dir

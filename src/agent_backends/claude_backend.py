@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import urllib.request
 from typing import Dict, Optional
 
@@ -44,6 +45,11 @@ class ClaudeBackend(AgentBackend):
         self.cli_path = os.environ.get(
             "CLAUDE_CODE_PATH", shutil.which("claude") or "claude"
         )
+
+    @property
+    def isolates_workspace_reads(self) -> bool:
+        """Claude uses per-run permission rules plus a PreToolUse path guard."""
+        return True
 
     def get_tool_prefix(self) -> str:
         return "mcp__chroma__"
@@ -208,6 +214,16 @@ class ClaudeBackend(AgentBackend):
 
     def setup_workspace(self, output_dir: str, task) -> Optional[str]:
         """Generate MCP desktop config + register project-scoped MCP servers."""
+        cve_workspace_path = getattr(task, "cve_workspace_path", None)
+        self._cve_workspace_path = (
+            os.path.realpath(cve_workspace_path)
+            if cve_workspace_path
+            else None
+        )
+        private_policy_dir = getattr(task, "controller_private_dir", None)
+        if not private_policy_dir:
+            raise RuntimeError("Controller-private policy directory is required.")
+        self._runtime_policy_path = self._generate_runtime_policy(private_policy_dir)
         if self.ablation_mode in _NO_CHROMA_MODES:
             # Remove any existing .mcp.json so no MCP tools are available
             mcp_json = os.path.join(output_dir, ".mcp.json")
@@ -217,6 +233,7 @@ class ClaudeBackend(AgentBackend):
             return None
 
         config_path = self._generate_mcp_config(output_dir)
+        self._mcp_config_path = config_path
         if self.ablation_mode not in _NO_LSP_MODES:
             self._setup_project_scoped_codeql(output_dir)
         else:
@@ -233,8 +250,15 @@ class ClaudeBackend(AgentBackend):
     ) -> Dict:
         """Execute a single Claude Code context window."""
         model_id = MODELS.get(self.model, self.model)
+        env = self._runtime_env_for_cli(env)
+        cve_workspace_path = getattr(self, "_cve_workspace_path", None)
+        env["QLCODER_AGENT_RESULTS_DIR"] = os.path.realpath(cwd)
+        env["QLCODER_AGENT_CVE_DIR"] = cve_workspace_path or ""
 
         allowed_tools, disallowed_tools = self._get_tool_flags()
+        allowed_tools = self._scoped_file_permissions(
+            allowed_tools, cwd, cve_workspace_path
+        )
         cmd = [
             self.cli_path,
             "--print",
@@ -242,8 +266,16 @@ class ClaudeBackend(AgentBackend):
             "--model", model_id,
             "--max-turns", "50",
             "--verbose",
+            "--permission-mode", "dontAsk",
+            "--permission-prompts", "none",
             "--allowedTools", allowed_tools,
         ]
+        runtime_policy_path = getattr(self, "_runtime_policy_path", None)
+        if runtime_policy_path:
+            cmd += ["--settings", runtime_policy_path]
+        mcp_config_path = getattr(self, "_mcp_config_path", None)
+        if mcp_config_path:
+            cmd += ["--mcp-config", mcp_config_path, "--strict-mcp-config"]
         if disallowed_tools:
             cmd += ["--disallowedTools", disallowed_tools]
 
@@ -284,6 +316,84 @@ class ClaudeBackend(AgentBackend):
                 "api_usage": self.parse_usage(""),
             }
 
+    @staticmethod
+    def _runtime_env_for_cli(base_env: dict) -> dict:
+        """Carry provider routing into the child process without exposing settings.
+
+        Some deployments keep the Anthropic-compatible endpoint and token in a
+        user settings file, so the controller copies only provider runtime
+        entries into the child process. The settings file itself is not exposed
+        through the agent's file-access policy.
+        """
+        runtime_env = dict(base_env)
+        settings_path = os.environ.get(
+            "CLAUDE_SETTINGS_PATH",
+            os.path.expanduser("~/.claude/settings.json"),
+        )
+        try:
+            with open(settings_path, encoding="utf-8") as settings_file:
+                settings = json.load(settings_file)
+            for name, value in settings.get("env", {}).items():
+                if name.startswith(("ANTHROPIC_", "CLAUDE_CODE_")):
+                    runtime_env.setdefault(name, str(value))
+        except (OSError, ValueError, TypeError):
+            pass
+        return runtime_env
+
+    @staticmethod
+    def _absolute_rule(tool: str, path: str) -> str:
+        # Claude permission syntax uses a double slash for filesystem-absolute
+        # paths: Read(//root/project/**), not Read(/root/project/**).
+        normalized = os.path.realpath(path).replace(os.sep, "/")
+        return f"{tool}(/" + normalized + "/**)"
+
+    def _scoped_file_permissions(
+        self, allowed_tools: str, results_dir: str, cve_dir: Optional[str]
+    ) -> str:
+        rules = [rule for rule in allowed_tools.split(",") if rule]
+        rules.append(self._absolute_rule("Read", results_dir))
+        rules.append(self._absolute_rule("Edit", results_dir))
+        if cve_dir:
+            rules.append(self._absolute_rule("Read", cve_dir))
+        return ",".join(rules)
+
+    def _generate_runtime_policy(self, private_policy_dir: str) -> str:
+        """Create a controller-owned hook policy for this Claude invocation."""
+        policy_dir = os.path.join(private_policy_dir, "agent_policy")
+        os.makedirs(policy_dir, exist_ok=True)
+        policy_path = os.path.join(policy_dir, "agent_path_policy.json")
+        guard_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "claude_path_guard.py")
+        )
+        policy = {
+            "permissions": {
+                "denyInsteadOfPrompting": True,
+                "disableBypassPermissionsMode": "disable",
+                "disableAutoMode": "disable",
+            },
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": (
+                            "Read|Glob|Grep|Edit|Write|NotebookEdit|Bash|PowerShell|"
+                            "mcp__codeql__.*"
+                        ),
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": sys.executable,
+                                "args": [guard_path],
+                                "timeout": 10,
+                            }
+                        ],
+                    }
+                ]
+            },
+        }
+        with open(policy_path, "w") as policy_file:
+            json.dump(policy, policy_file, indent=2)
+        return policy_path
+
     def _get_tool_flags(self) -> tuple:
         """Return (allowed_tools_str, disallowed_tools_str) for the current ablation mode."""
         chroma_disallow = (
@@ -294,15 +404,34 @@ class ClaudeBackend(AgentBackend):
             "mcp__chroma__chroma_update_documents,"
             "mcp__chroma__chroma_delete_documents"
         )
-        base_disallow = f"WebSearch,Bash(codeql:*),Bash(python:*),{chroma_disallow}"
+        base_disallow = (
+            "WebSearch,WebFetch,Bash,PowerShell,"
+            "mcp__codeql__codeql_open_file,mcp__codeql__codeql_set_workspace,"
+            f"{chroma_disallow}"
+        )
+
+        # Do not expose CodeQL MCP operations that can retarget the language
+        # server or open arbitrary host files. Query editing and diagnostics
+        # remain available for candidate queries under results/.
+        codeql_safe = ",".join([
+            "mcp__codeql__codeql_complete",
+            "mcp__codeql__codeql_definition",
+            "mcp__codeql__codeql_diagnostics",
+            "mcp__codeql__codeql_format",
+            "mcp__codeql__codeql_hover",
+            "mcp__codeql__codeql_references",
+            "mcp__codeql__codeql_status",
+            "mcp__codeql__codeql_update_file",
+            "mcp__codeql__codeql_validate",
+        ])
 
         if self.ablation_mode == "no_tools":
-            return "TodoWrite,Read,Write,Glob,Grep,Edit", "WebSearch,Bash(codeql:*),Bash(python:*)"
+            return "TodoWrite", "WebSearch,WebFetch,Bash,PowerShell"
         elif self.ablation_mode == "no_lsp":
-            return "mcp__chroma,TodoWrite,Read,Write,Glob,Grep,Edit", base_disallow
+            return "mcp__chroma,TodoWrite", base_disallow
         else:
             # full, no_docs, no_ast — full MCP access; prompt controls behaviour
-            return "mcp__chroma,mcp__codeql,TodoWrite,Read,Write,Glob,Grep,Edit", base_disallow
+            return f"mcp__chroma,{codeql_safe},TodoWrite", base_disallow
 
     # Prompt generation
 

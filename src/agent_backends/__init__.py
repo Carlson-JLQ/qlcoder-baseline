@@ -25,6 +25,16 @@ class AgentBackend(ABC):
             raise ValueError(f"Unknown ablation_mode {ablation_mode!r}. Choose from {ABLATION_MODES}")
         self.ablation_mode = ablation_mode
 
+    @property
+    def isolates_workspace_reads(self) -> bool:
+        """Whether the backend confines agent file reads to its workspace.
+
+        Ground-truth evaluation is deliberately kept outside the agent workspace.
+        Backends must opt in only when their CLI enforces this boundary rather
+        than merely relying on a prompt instruction.
+        """
+        return False
+
     @abstractmethod
     async def execute_prompt(
         self,
