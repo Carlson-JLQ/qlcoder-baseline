@@ -10,11 +10,30 @@ from typing import Dict, List, Optional, Tuple, Any
 from dataclasses import dataclass
 from datetime import datetime
 import tempfile
+import time
+from dataclasses import asdict
 import pandas as pd
 try:
     from .config import CODEQL_PATH
+    from .run_capture import write_summary
 except ImportError:
     from config import CODEQL_PATH
+    from run_capture import write_summary
+
+COMPILE_TIMEOUT = 180
+QUERY_TIMEOUT = 300
+
+
+async def communicate_with_timeout(process, timeout):
+    communication = asyncio.create_task(process.communicate())
+    try:
+        return await asyncio.wait_for(asyncio.shield(communication), timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        if process.returncode is None:
+            process.kill()
+        await communication
+        raise
+
 
 @dataclass
 class QueryResult:
@@ -28,6 +47,7 @@ class QueryResult:
     success: bool
     error: Optional[str] = None
     num_results: int = 0
+    duration_seconds: Optional[float] = None
 
 
 @dataclass
@@ -79,6 +99,7 @@ class QueryExecutionSubagent:
         csv_path = os.path.join(output_dir, f"{base_name}_results.csv")
         sarif_path = os.path.join(output_dir, f"{base_name}_results.sarif")
         
+        started = time.monotonic()
         try:
             self.logger.info(f"Running query on {database_type} database")
             
@@ -108,6 +129,7 @@ class QueryExecutionSubagent:
                 sarif_path=sarif_path,
                 success=True,
                 num_results=num_results,
+                duration_seconds=time.monotonic() - started,
             )
             
         except Exception as e:
@@ -121,7 +143,8 @@ class QueryExecutionSubagent:
                 csv_path=csv_path,
                 sarif_path=sarif_path,
                 success=False,
-                error=str(e)
+                error=str(e) or type(e).__name__,
+                duration_seconds=time.monotonic() - started,
             )
     
     async def _run_codeql_query(self, query_path: str, database_path: str, output_path: str):
@@ -139,7 +162,7 @@ class QueryExecutionSubagent:
             stderr=asyncio.subprocess.PIPE
         )
         
-        stdout, stderr = await process.communicate()
+        stdout, stderr = await communicate_with_timeout(process, QUERY_TIMEOUT)
         
         if process.returncode != 0:
             raise RuntimeError(f"CodeQL query failed: {stderr.decode()}")
@@ -159,7 +182,7 @@ class QueryExecutionSubagent:
             stderr=asyncio.subprocess.PIPE
         )
         
-        stdout, stderr = await process.communicate()
+        stdout, stderr = await communicate_with_timeout(process, QUERY_TIMEOUT)
         
         if process.returncode != 0:
             raise RuntimeError(f"BQRS decode failed: {stderr.decode()}")
@@ -184,7 +207,7 @@ class QueryExecutionSubagent:
             stderr=asyncio.subprocess.PIPE
         )
         
-        stdout, stderr = await process.communicate()
+        stdout, stderr = await communicate_with_timeout(process, QUERY_TIMEOUT)
         stdout_str = stdout.decode() if stdout else ""
         stderr_str = stderr.decode() if stderr else ""
         
@@ -192,16 +215,13 @@ class QueryExecutionSubagent:
             self.logger.error(f"SARIF generation failed with return code {process.returncode}")
             self.logger.error(f"STDOUT: {stdout_str}")
             self.logger.error(f"STDERR: {stderr_str}")
-            # Create empty SARIF file so evaluation doesn't crash
-            self.logger.info(f"Creating empty SARIF file: {sarif_path}")
-            with open(sarif_path, 'w') as f:
-                json.dump({"runs": [{"results": []}]}, f)
+            raise RuntimeError(f"SARIF generation failed (exit {process.returncode})")
         else:
             self.logger.info(f"SARIF generation successful: {sarif_path}")
             if os.path.exists(sarif_path):
                 self.logger.info(f"SARIF file size: {os.path.getsize(sarif_path)} bytes")
             else:
-                self.logger.error(f"SARIF file was not created despite success: {sarif_path}")
+                raise RuntimeError(f"SARIF file was not created: {sarif_path}")
     
     def _count_csv_results(self, csv_path: str) -> int:
         """Count results in CSV file"""
@@ -294,6 +314,8 @@ class EvaluationCalculator:
             
             # Use evaluation.py exactly as it works - no complex method matching
             result = evaluator.evaluate_sarif_result(sarif_path, "", database_path)
+            if "recall_method" not in result or "num_tp_results_method" not in result:
+                raise RuntimeError(result.get("error", "Incomplete SARIF evaluation"))
             
             # DEBUG: Show detailed evaluation results
             self.logger.info(f"Raw evaluation result: {result}")
@@ -558,7 +580,7 @@ class CompilationSubagent:
                 stderr=asyncio.subprocess.PIPE
             )
             
-            stdout, stderr = await process.communicate()
+            stdout, stderr = await communicate_with_timeout(process, COMPILE_TIMEOUT)
             
             result = {
                 "query_path": query_path,
@@ -580,7 +602,7 @@ class CompilationSubagent:
             return {
                 "query_path": query_path,
                 "success": False,
-                "error": str(e),
+                "error": str(e) or type(e).__name__,
                 "return_code": -1
             }
     
@@ -642,42 +664,48 @@ class ParallelQueryExecutor:
     ) -> tuple[str, EvaluationResult, EvaluationResult, bool]:
         """Run query and return detailed evaluation results"""
         
-        # Run queries in parallel
-        vuln_task = self.subagent.run_query_on_database(
-            query_path, vuln_db_path, "vulnerable", iteration_number, output_dir
-        )
-        
-        fixed_task = self.subagent.run_query_on_database(
-            query_path, fixed_db_path, "fixed", iteration_number, output_dir
-        )
-        
-        vuln_result, fixed_result = await asyncio.gather(vuln_task, fixed_task)
-        
-        # Perform detailed evaluation on both results
-        vuln_eval = EvaluationResult(
+        empty_evaluation = EvaluationResult(
             recall_method=False, num_tp_methods=0, total_fixed_methods=0, 
             num_results=0, num_paths=0, fixed_methods=[], hit_methods=[], missed_methods=[],
             recall_file=False, num_tp_files=0, total_fixed_files=0, 
             fixed_files=[], hit_files=[], missed_files=[], full_result={}
         )
-        fixed_eval = EvaluationResult(
-            recall_method=False, num_tp_methods=0, total_fixed_methods=0,
-            num_results=0, num_paths=0, fixed_methods=[], hit_methods=[], missed_methods=[],
-            recall_file=False, num_tp_files=0, total_fixed_files=0,
-            fixed_files=[], hit_files=[], missed_files=[], full_result={}
-        )
-        if vuln_result.success and os.path.exists(vuln_result.sarif_path):
-            vuln_eval = self.evaluator.evaluate_sarif_result(vuln_result.sarif_path, vuln_db_path)
 
-        if fixed_result.success and os.path.exists(fixed_result.sarif_path):
-            fixed_eval = self.evaluator.evaluate_sarif_result(fixed_result.sarif_path, fixed_db_path)
+        details = {}
+
+        async def run_and_record(database_path, side):
+            execution = await self.subagent.run_query_on_database(
+                query_path, database_path, side, iteration_number, output_dir
+            )
+            evaluation = empty_evaluation
+            if execution.success and os.path.exists(execution.sarif_path):
+                evaluation = self.evaluator.evaluate_sarif_result(execution.sarif_path, database_path)
+            evaluated = execution.success and "recall_method" in evaluation.full_result
+            target_alerts = evaluation.num_tp_methods if evaluated else None
+            details[side] = {
+                **asdict(execution), "evaluated": evaluated,
+                "sarif_alerts": evaluation.num_results if evaluated else None,
+                "target_alerts": target_alerts,
+                "non_target_alerts": evaluation.num_results - target_alerts if evaluated else None,
+            }
+            if self.evaluator.private_output_dir:
+                write_summary(Path(self.evaluator.private_output_dir) /
+                              f"execution_iter_{iteration_number}.json", details)
+            return execution, evaluation
+
+        (vuln_result, vuln_eval), (fixed_result, fixed_eval) = await asyncio.gather(
+            run_and_record(vuln_db_path, "vulnerable"),
+            run_and_record(fixed_db_path, "fixed"),
+        )
         # Generate enhanced summary
         summary = self._generate_evaluation_summary(
             vuln_result, fixed_result, vuln_eval, fixed_eval, iteration_number
         )
         
-        execution_successful = vuln_result.success and fixed_result.success
-        
+        execution_successful = all(
+            execution.success and "recall_method" in evaluation.full_result
+            for execution, evaluation in ((vuln_result, vuln_eval), (fixed_result, fixed_eval))
+        )
         return summary, vuln_eval, fixed_eval, execution_successful
     
     def _generate_evaluation_summary(
@@ -708,7 +736,11 @@ class ParallelQueryExecutor:
         # Basic result counts
         lines.append(f"Results: Vulnerable={vuln_result.num_results}, Fixed={fixed_result.num_results}")
 
-        hidden_passed = vuln_eval.num_tp_methods > 0 and not fixed_eval.recall_method
+        hidden_passed = (
+            vuln_result.success and fixed_result.success
+            and "recall_method" in vuln_eval.full_result and "recall_method" in fixed_eval.full_result
+            and vuln_eval.num_tp_methods > 0 and not fixed_eval.recall_method
+        )
         lines.append(f"Hidden evaluator verdict: {'PASS' if hidden_passed else 'FAIL'}")
         if hidden_passed:
             lines.append("The candidate satisfies the hidden evaluation criteria.")

@@ -11,7 +11,7 @@ the CLI reports, which is correct for genuine Claude models.
 import re
 from typing import Dict, Optional
 
-# USD per one million tokens.
+# CNY per one million tokens for the configured DeepSeek deployments.
 MODEL_PRICING: Dict[str, Dict[str, float]] = {
     "deepseek-v4.1-flash-itkk": {
         "input_cache_hit": 0.04,
@@ -28,6 +28,12 @@ MODEL_PRICING: Dict[str, Dict[str, float]] = {
         "output": 8.0,
     },
     "deepseek-v4.1-flash-ark":{
+        "input_cache_hit": 0.04,
+        "input_cache_miss": 2.0,
+        "cache_write": 2.0,
+        "output": 8.0,
+    },
+    "deepseek-v4.1-flash-261214-ark":{
         "input_cache_hit": 0.04,
         "input_cache_miss": 2.0,
         "cache_write": 2.0,
@@ -59,7 +65,7 @@ def compute_cost(
     cache_creation_tokens: int,
     output_tokens: int,
 ) -> Optional[float]:
-    """Return the USD cost for one usage record, or None if the model is unpriced.
+    """Return the CNY cost for one usage record, or None if the model is unpriced.
 
     ``input_tokens`` from the CLI excludes cache reads: a request served from
     cache reports the cached portion under ``cache_read_input_tokens`` and only

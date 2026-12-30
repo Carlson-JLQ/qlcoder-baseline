@@ -1,6 +1,8 @@
 import asyncio
+import json
 import logging
 import os
+from pathlib import Path
 import sys
 import tempfile
 import unittest
@@ -52,6 +54,17 @@ def evaluation_result(*, recall_method=False, tp_methods=0, results=0):
 
 
 class GroundTruthIsolationTests(unittest.TestCase):
+    def test_failed_fixed_execution_cannot_pass(self):
+        agent = object.__new__(QLAgentIterative)
+        agent.logger = logging.getLogger("test")
+        candidate = IterationResult(
+            iteration_number=1, compilation_successful=True, vuln_tp_methods=1,
+            fixed_recall_method=False, success=False,
+        )
+        self.assertFalse(agent._is_iteration_successful(candidate))
+        candidate.success = True
+        self.assertTrue(agent._is_iteration_successful(candidate))
+
     def test_only_current_cve_directory_is_exposed(self):
         with tempfile.TemporaryDirectory() as working_dir:
             cves_root = os.path.join(working_dir, "cves")
@@ -200,35 +213,43 @@ class GroundTruthIsolationTests(unittest.TestCase):
             def __init__(self):
                 self.stdin = FakeStdin()
                 self.returncode = 0
+                self.stdout = asyncio.StreamReader()
+                self.stdout.feed_data(b'{"type":"result","result":"ok"}')
+                self.stdout.feed_eof()
+                self.stderr = asyncio.StreamReader()
+                self.stderr.feed_eof()
 
-            async def communicate(self):
-                return b'{"result":"ok"}', b""
+            async def wait(self):
+                return self.returncode
 
         backend = ClaudeBackend("sonnet-4", logging.getLogger("test"))
         backend._cve_workspace_path = "/safe/cves/CVE-TEST"
         fake_process = FakeProcess()
 
-        with patch(
-            "agent_backends.claude_backend.asyncio.create_subprocess_exec",
-            return_value=fake_process,
+        with tempfile.TemporaryDirectory() as results_dir, patch(
+            "agent_backends.claude_backend.asyncio.create_subprocess_exec", return_value=fake_process
         ) as create_process:
-            asyncio.run(
+            result = asyncio.run(
                 backend.execute_prompt(
                     "inspect the implementation",
                     {},
-                    "/safe/results",
+                    results_dir,
                     "phase1",
                 )
             )
+            self.assertEqual(result["returncode"], 0)
+            self.assertEqual(json.loads(result["stdout"])[0]["type"], "result")
+            self.assertTrue(Path(results_dir, "phase1_events.jsonl").is_file())
 
         command = create_process.call_args.args
+        self.assertEqual(command[command.index("--output-format") + 1], "stream-json")
         self.assertNotIn("--restricted", command)
         self.assertNotIn("--add-dir", command)
         self.assertEqual(command[command.index("--permission-mode") + 1], "dontAsk")
         allowed = command[command.index("--allowedTools") + 1]
         self.assertIn("Read(//safe/cves/CVE-TEST/**)", allowed)
-        self.assertIn("Read(//safe/results/**)", allowed)
-        self.assertIn("Edit(//safe/results/**)", allowed)
+        self.assertIn(f"Read(/{results_dir}/**)", allowed)
+        self.assertIn(f"Edit(/{results_dir}/**)", allowed)
         self.assertNotIn("Edit(//safe/cves/CVE-TEST/**)", allowed)
         self.assertNotIn("/root/qlcoder-baseline", command)
         disallowed = command[command.index("--disallowedTools") + 1]

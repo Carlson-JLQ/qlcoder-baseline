@@ -219,3 +219,4 @@ data/chroma_db
 codeql-lsp-mcp/node_modules/
 cwe-bench-java/
 logs/
+codeql-standard-libraries/

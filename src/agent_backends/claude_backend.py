@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import urllib.request
+from pathlib import Path
 from typing import Dict, Optional
 
 from . import AgentBackend
@@ -17,6 +18,7 @@ from src.config import (
     CODEQL_MCP_PATH,
 )
 from . import claude_prompts as prompts
+from src.run_capture import parse_cli_trace
 try:
     from src.pricing import compute_cost
 except ImportError:
@@ -35,10 +37,12 @@ MODELS = {
     "deepseek-v4.1-flash-itkk": "deepseek-v4.1-flash-itkk[1M]",
     "deepseek-v4.1-flash-ark-eco": "deepseek-v4.1-flash-ark-eco[1M]",
     "deepseek-v4.1-flash-ark": "deepseek-v4.1-flash-ark[1M]",
+    "deepseek-v4.1-flash-261214-ark": "deepseek-v4.1-flash-261214-ark[1M]",
 }
 
 
 class ClaudeBackend(AgentBackend):
+    session_timeout_sec = 3600
 
     def __init__(self, model: str, logger, ablation_mode: str = "full"):
         super().__init__(model, logger, ablation_mode=ablation_mode)
@@ -111,9 +115,15 @@ class ClaudeBackend(AgentBackend):
         key, entry = max(model_usage.items(), key=lambda kv: kv[1].get("costUSD", 0))
         return entry.get("canonicalModel") or key
 
+    @staticmethod
+    def _cli_version_from_trace(stdout: str) -> Optional[str]:
+        match = re.search(r'"claude_code_version"\s*:\s*"([^"]+)"', stdout[:32768])
+        return match[1] if match else None
+
     def parse_usage(self, stdout: str) -> Dict:
         usage = {
             "total_cost_usd": 0.0,
+            "total_cost_cny": None,
             "reported_cost_usd": 0.0,
             "cost_source": "none",
             "total_input_tokens": 0,
@@ -144,15 +154,16 @@ class ClaudeBackend(AgentBackend):
             )
             if computed is not None:
                 # The CLI prices unrecognized models at an unrelated list rate.
-                usage["total_cost_usd"] = computed
+                usage["total_cost_cny"] = computed
                 usage["cost_source"] = "pricing_table"
             else:
                 usage["total_cost_usd"] = usage["reported_cost_usd"]
                 usage["cost_source"] = "cli_reported"
 
+            amount = (f"{computed:.6f} CNY" if computed is not None
+                      else f"${usage['total_cost_usd']:.6f} (CLI estimate)")
             self.logger.info(
-                f"Parsed API usage for {model or 'unknown model'}: "
-                f"cost ${usage['total_cost_usd']:.6f} ({usage['cost_source']}), "
+                f"Parsed API usage for {model or 'unknown model'}: cost {amount}, "
                 f"tokens in={usage['total_input_tokens']}, "
                 f"cache_read={usage['total_cache_read_tokens']}, "
                 f"cache_write={usage['total_cache_creation_tokens']}, "
@@ -193,7 +204,7 @@ class ClaudeBackend(AgentBackend):
                     usage["total_output_tokens"],
                 )
                 if computed is not None:
-                    usage["total_cost_usd"] = computed
+                    usage["total_cost_cny"] = computed
                     usage["cost_source"] = "pricing_table"
                 else:
                     usage["total_cost_usd"] = usage["reported_cost_usd"]
@@ -201,7 +212,8 @@ class ClaudeBackend(AgentBackend):
 
                 self.logger.info(
                     f"Parsed {usage['sessions_count']} API usage entries from regex fallback, "
-                    f"total cost: ${usage['total_cost_usd']:.6f} ({usage['cost_source']})"
+                    f"total cost: {computed:.6f} CNY" if computed is not None else
+                    f"CLI USD estimate: ${usage['total_cost_usd']:.6f}"
                 )
             else:
                 self.logger.warning("No Claude API usage data found in output")
@@ -262,7 +274,7 @@ class ClaudeBackend(AgentBackend):
         cmd = [
             self.cli_path,
             "--print",
-            "--output-format", "json",
+            "--output-format", "stream-json",
             "--model", model_id,
             "--max-turns", "50",
             "--verbose",
@@ -279,6 +291,15 @@ class ClaudeBackend(AgentBackend):
         if disallowed_tools:
             cmd += ["--disallowedTools", disallowed_tools]
 
+        stdout_path = os.path.join(cwd, f"{phase_name}_events.jsonl")
+        stderr_path = os.path.join(cwd, f"{phase_name}_stderr.txt")
+
+        async def save_stream(reader, path):
+            with open(path, "wb") as stream:
+                while chunk := await reader.read(65536):
+                    stream.write(chunk)
+                    stream.flush()
+
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -289,22 +310,57 @@ class ClaudeBackend(AgentBackend):
                 cwd=cwd,
             )
 
-            process.stdin.write(prompt.encode())
-            process.stdin.close()
-
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                process.communicate(), timeout=3600
+            completion = asyncio.gather(
+                save_stream(process.stdout, stdout_path),
+                save_stream(process.stderr, stderr_path),
+                process.wait(),
             )
-
-            stdout_str = stdout_bytes.decode("utf-8")
-            stderr_str = stderr_bytes.decode("utf-8")
+            timed_out = False
+            try:
+                process.stdin.write(prompt.encode())
+                process.stdin.close()
+                await asyncio.wait_for(asyncio.shield(completion), timeout=self.session_timeout_sec)
+            except asyncio.TimeoutError:
+                timed_out = True
+                if process.returncode is None:
+                    process.kill()
+                # A descendant can keep inherited pipes open after Claude exits.
+                try:
+                    await asyncio.wait_for(completion, timeout=5)
+                except asyncio.TimeoutError:
+                    pass
+            trace = Path(stdout_path).read_text(encoding="utf-8", errors="replace")
+            events = parse_cli_trace(trace)
+            # Keep the established JSON-array output for prompts and the trace viewer.
+            stdout_str = json.dumps(events, ensure_ascii=False) if events else trace
+            stderr_str = Path(stderr_path).read_text(encoding="utf-8", errors="replace")
+            if timed_out:
+                stderr_str += f"\nClaude session exceeded {self.session_timeout_sec} seconds"
             api_usage = self.parse_usage(stdout_str)
+            raw_result = self._parse_result_object(stdout_str) or {}
+            raw_usage = raw_result.get("usage")
+            reasoning = (raw_usage or {}).get("output_tokens_details") or {}
+            model_usage = raw_result.get("modelUsage") or {}
 
             return {
                 "stdout": stdout_str,
                 "stderr": stderr_str,
-                "returncode": process.returncode,
+                "returncode": 124 if timed_out else process.returncode,
                 "api_usage": api_usage,
+                "capture": {
+                    "raw_usage": raw_usage,
+                    "raw_model_usage": model_usage,
+                    "actual_model": self._model_from_result(raw_result) or None,
+                    "agent_turns": raw_result.get("num_turns"),
+                    "duration_ms": raw_result.get("duration_ms"),
+                    "duration_api_ms": raw_result.get("duration_api_ms"),
+                    "reasoning_tokens": reasoning.get("thinking_tokens"),
+                    "cli_reported_cost_usd": raw_result.get("total_cost_usd"),
+                    "cli_result_subtype": raw_result.get("subtype"),
+                    "cli_version": self._cli_version_from_trace(stdout_str),
+                    "timed_out": timed_out,
+                    "parsing_errors": api_usage["parsing_errors"],
+                },
             }
 
         except Exception as e:
@@ -498,6 +554,8 @@ class ClaudeBackend(AgentBackend):
         args = [
             "uvx",
             "--with", "pydantic==2.10.6",
+            "--with", "numpy==2.5.5",
+            "--with", "fastavro==1.14.0",
             "chroma-mcp==0.2.6",
             "--client-type", "http",
             "--host", CHROMA_HOST,

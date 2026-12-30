@@ -10,11 +10,14 @@ import re
 import logging
 import time
 import shutil
+import csv
+import hashlib
 from typing import Dict, List, Optional, Union, Any
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from query_subagents_evaluation import EvaluationCalculator
+from run_capture import record, read_events, summarize, write_summary
 import argparse
 from datetime import datetime 
 os.environ["ANONYMIZED_TELEMETRY"] = "false"
@@ -47,6 +50,11 @@ class QLAgentIterative:
         self.logger = logging.getLogger(__name__)
         self.backend = create_backend(agent_type, model, self.logger, ablation_mode=ablation_mode)
         self.iteration_results = []
+        self.agent_type = agent_type
+
+    def _capture(self, event, **fields):
+        if getattr(self, "capture_path", None):
+            record(self.capture_path, event, **fields)
 
     def setup_logging(self, private_output_dir: str):
         """Set up controller/evaluator logs outside the agent workspace."""
@@ -117,6 +125,7 @@ class QLAgentIterative:
         """Run iterative analysis with context windows and automated testing"""
         
         start_time = datetime.now()
+        started = time.monotonic()
         self.setup_chroma_db()
         
         # Setup output directory
@@ -124,6 +133,8 @@ class QLAgentIterative:
         os.makedirs(output_base, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         dir_name = f"ql_agent_{task.cve_id or 'unknown'}_{timestamp}_{task.max_iteration}-iterations_{task.model}_{self.backend.ablation_mode}"
+        if os.environ.get("QLCODER_CAPTURE_PATH"):
+            dir_name += f"_{Path(os.environ['QLCODER_CAPTURE_PATH']).stem}"
         self.temp_dir = os.path.join(output_base, dir_name)
         os.makedirs(self.temp_dir, exist_ok=True)
 
@@ -137,6 +148,50 @@ class QLAgentIterative:
         self.private_eval_dir = os.path.join(private_root, dir_name)
         os.makedirs(self.private_eval_dir, mode=0o700, exist_ok=True)
         os.chmod(self.private_eval_dir, 0o700)
+        self.capture_path = Path(os.environ.get(
+            "QLCODER_CAPTURE_PATH", str(Path(self.private_eval_dir) / "events.jsonl")
+        ))
+        self.capture_path.parent.mkdir(parents=True, exist_ok=True)
+        self._capture("workspace", results_dir=str(Path(self.temp_dir, "results").resolve()),
+                      private_evaluation_dir=str(Path(self.private_eval_dir).resolve()))
+        from config import FIX_INFO, PROJECT_INFO, CODEQL_PATH
+        try:
+            version = subprocess.run([CODEQL_PATH, "version", "--format=json"],
+                                     capture_output=True, text=True, check=True, timeout=5)
+            codeql_version = json.loads(version.stdout).get("version")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            codeql_version = None
+        project = {}
+        with open(PROJECT_INFO, encoding="utf-8", newline="") as source:
+            project = next((row for row in csv.DictReader(source) if row["cve_id"] == task.cve_id), {})
+        inputs = {}
+        for side, db in (("vulnerable", task.vuln_db_path), ("fixed", task.fixed_db_path)):
+            metadata = Path(db) / "codeql-database.yml"
+            text = metadata.read_text(encoding="utf-8") if metadata.is_file() else ""
+            sha = re.search(r"(?m)^\s+sha:\s*(\S+)", text)
+            inputs[side] = {"database_path": str(Path(db).resolve()), "sha": sha[1] if sha else None}
+        self._capture(
+            "start", cwe_id=project.get("cwe_id"), dataset_source=getattr(task, "dataset_source", None),
+            model=task.model, agent_backend=self.agent_type, ablation_mode=self.backend.ablation_mode,
+            max_iteration=task.max_iteration, max_turns=50 if self.agent_type == "claude" else None,
+            agent_session_timeout_sec=getattr(self.backend, "session_timeout_sec", None),
+            compile_timeout_sec=180, query_timeout_sec=300, codeql_path=CODEQL_PATH,
+            codeql_version=codeql_version,
+            results_dir=str(Path(self.temp_dir, "results").resolve()),
+            private_evaluation_dir=str(Path(self.private_eval_dir).resolve()),
+            databases=inputs, diff_path=task.diff_path,
+            diff_sha256=(hashlib.sha256(Path(task.diff_path).read_bytes()).hexdigest()
+                         if task.diff_path else None),
+            qlpack_sha256=hashlib.sha256(Path(QL_CODER_ROOT_DIR, "qlpack.yml").read_bytes()).hexdigest(),
+            build_report_path=(str(Path(task.vuln_db_path).resolve().parent / "build-report.json")
+                               if (Path(task.vuln_db_path).resolve().parent / "build-report.json").is_file()
+                               else None),
+            diff_text_sha256=hashlib.sha256(task.fix_commit_diff.encode("utf-8")).hexdigest(),
+            ground_truth_sha256=hashlib.sha256(Path(FIX_INFO).read_bytes()).hexdigest(),
+            project_info_sha256=hashlib.sha256(Path(PROJECT_INFO).read_bytes()).hexdigest(),
+            started_at=start_time.isoformat(),
+        )
+        final_status, stop_reason, final_query, verified_iter = "crash", "controller_error", None, None
 
         enforce_isolation = os.environ.get("QLCODER_ENFORCE_AGENT_ISOLATION", "1") != "0"
         if enforce_isolation and not self.backend.isolates_workspace_reads:
@@ -179,6 +234,10 @@ class QLAgentIterative:
             )
             
             if not phase1_result["success"] or not phase2_result["success"]:
+                final_status = "unverified"
+                stop_reason = "phase1_failed" if not phase1_result["success"] else "phase2_failed"
+                if phase1_result.get("error") == "context_timeout":
+                    final_status, stop_reason = "timeout", "phase1_context_timeout"
                 return {"success": False, "error": "Setup phases failed"}
             
             # Phase 3: Iterative query refinement
@@ -196,10 +255,17 @@ class QLAgentIterative:
             else:
                 phase1_output = phase1_text
 
+            phase_started = time.monotonic()
+            self._capture("phase_started", name="phase3")
             final_result = await self._run_iterative_phase3(
                 task, config_path, output_dir, use_cache, collection_name,
                 phase1_output=phase1_output
             )
+            self._capture("phase", name="phase3", duration_seconds=time.monotonic() - phase_started)
+            final_query = final_result.get("final_query")
+            verified_iter = final_result.get("iterations_used") if final_result["success"] else None
+            final_status = "verified" if final_result["success"] else "unverified"
+            stop_reason = "passed_both_dbs" if final_result["success"] else "max_iteration_reached"
             
             # Combine results
             result = {
@@ -217,9 +283,6 @@ class QLAgentIterative:
                 "error": final_result.get("error")
             }
             
-            # Generate comprehensive cost summary with real API usage data
-            self._create_cost_usage_summary(output_dir, task.cve_id)
-            
             # Save metadata
             end_time = datetime.now()
             self._save_metadata(task, result, start_time, end_time, use_cache, collection_name)
@@ -228,6 +291,7 @@ class QLAgentIterative:
             
         except Exception as e:
             self.logger.error(f"Iterative analysis failed: {e}")
+            self._capture("controller_error", error_type=type(e).__name__, error=str(e))
             return {
                 "success": False,
                 "error": str(e),
@@ -235,7 +299,18 @@ class QLAgentIterative:
                 "private_evaluation_dir": self.private_eval_dir,
             }
         finally:
-            await self.cleanup_mcp_servers()
+            self._capture("finish", final_status=final_status, stop_reason=stop_reason,
+                          final_ql_path=final_query, verified_iter=verified_iter)
+            results_dir = Path(self.temp_dir) / "results"
+            if results_dir.is_dir():
+                self._create_cost_usage_summary(str(results_dir), task.cve_id)
+            try:
+                await self.cleanup_mcp_servers()
+            finally:
+                write_summary(self.capture_path.with_name(f"{self.capture_path.stem}.summary.json"),
+                              summarize(read_events(self.capture_path), cve_id=task.cve_id,
+                                        run_id=self.capture_path.stem,
+                                        wall_time=time.monotonic() - started))
 
     def _resolve_agent_cve_workspace(self, task: VulnAnalysisTask) -> str:
         """Return only the current ``cves/<CVE-ID>`` directory for the agent."""
@@ -266,6 +341,8 @@ class QLAgentIterative:
         ablation = self.backend.ablation_mode
 
         # Phase 1: Identify security components
+        phase_started = time.monotonic()
+        self._capture("phase_started", name="phase1")
         phase1_prompt = self.backend.create_phase1_prompt(task)
         phase1_result = await self._execute_single_context_window(
             config_path, phase1_prompt, output_dir, task, 1, "phase1"
@@ -273,16 +350,32 @@ class QLAgentIterative:
 
         if ablation not in ("no_tools") and use_cache and phase1_result["success"]:
             save_output_to_chroma(phase1_result, 1, task, self.temp_dir, self.logger, collection_name)
+        self._capture("phase", name="phase1", success=phase1_result["success"],
+                      duration_seconds=time.monotonic() - phase_started)
 
         # Phase 2: Extract AST — skip for no_tools and no_ast modes
-        if ablation in ("no_tools", "no_ast"):
+        phase_started = time.monotonic()
+        self._capture("phase_started", name="phase2")
+        skipped = ablation in ("no_tools", "no_ast")
+        if skipped:
             self.logger.info(f"Ablation mode '{ablation}': skipping Phase 2 (AST extraction)")
             phase2_result = {"success": True, "output": ""}
         else:
-            phase2_result = await run_phase2(self, task, output_dir)
+            ast_started = time.monotonic()
+            self._capture("analysis_started", name="ast")
+            try:
+                phase2_result = await run_phase2(self, task, output_dir)
+            finally:
+                self._capture("analysis_timing", name="ast", duration_seconds=time.monotonic() - ast_started)
             if use_cache and phase2_result["success"]:
                 save_output_to_chroma(phase2_result, 2, task, self.temp_dir, self.logger, collection_name)
 
+        phase2_metrics = dict(name="phase2", duration_seconds=time.monotonic() - phase_started,
+                              success=phase2_result["success"], skipped=skipped,
+                              cached=phase2_result.get("cached", False),
+                              cache_id=phase2_result.get("cache_id"))
+        write_summary(Path(output_dir) / "phase2_metrics.json", phase2_metrics)
+        self._capture("phase", **phase2_metrics)
         return phase1_result, phase2_result
     
     async def _run_iterative_phase3(self, task: VulnAnalysisTask, config_path: str,
@@ -293,6 +386,7 @@ class QLAgentIterative:
         previous_feedback = None
 
         for iteration in range(1, task.max_iteration + 1):
+            self._capture("iteration_started", iteration=iteration)
             self.logger.info(f"Starting iteration {iteration}/{task.max_iteration}")
 
             # Create iteration-specific prompt
@@ -325,7 +419,12 @@ class QLAgentIterative:
             self.iteration_results.append(iteration_result)
             
             # Check if we have a successful query
-            if self._is_iteration_successful(iteration_result):
+            passed = self._is_iteration_successful(iteration_result)
+            self._capture("iteration", iteration=iteration, query_path=iteration_result.query_path,
+                          compilation_successful=iteration_result.compilation_successful,
+                          execution_successful=iteration_result.success, verified=passed,
+                          error=iteration_result.error)
+            if passed:
                 self.logger.info(f"Successful query found in iteration {iteration}")
                 return {
                     "success": True,
@@ -374,7 +473,11 @@ class QLAgentIterative:
         if task.fixed_db_path:
             env["FIXED_CODEQL_DB"] = os.path.abspath(task.fixed_db_path)
 
-        result = await self.backend.execute_prompt(prompt, env, output_dir, phase_name)  
+        started = time.monotonic()
+        self._capture("session_started", name=phase_name,
+                      output_path=str(Path(output_dir, f"{phase_name}_output.txt").resolve()),
+                      stream_path=str(Path(output_dir, f"{phase_name}_events.jsonl").resolve()))
+        result = await self.backend.execute_prompt(prompt, env, output_dir, phase_name)
         stdout_str = result["stdout"]
         stderr_str = result["stderr"]
         api_usage = result.get("api_usage", {})
@@ -400,12 +503,17 @@ class QLAgentIterative:
             "stderr_characters": len(stderr_str),
             "output_file": output_path,
             "timestamp": datetime.now().isoformat(),
+            "duration_seconds": time.monotonic() - started,
             "api_usage": api_usage
         }
+        self._capture("session", name=phase_name, success=success,
+                      duration_seconds=metrics["duration_seconds"],
+                      return_code=result["returncode"],
+                      **{"parsing_errors": api_usage.get("parsing_errors", []),
+                         **result.get("capture", {})})
         
         metrics_path = os.path.join(output_dir, f"{phase_name}_metrics.json")
-        with open(metrics_path, 'w') as f:
-            json.dump(metrics, f, indent=2)
+        write_summary(metrics_path, metrics)
         
         
         return {
@@ -413,6 +521,9 @@ class QLAgentIterative:
             "output": stdout_str,
             "stderr": stderr_str,
             "context_length": len(stdout_str),
+            "error": ("context_timeout" if result["returncode"] == 124 else
+                      result.get("capture", {}).get("cli_result_subtype") or "Context execution failed")
+                     if not success else None,
             "metrics_file": metrics_path
         }
               
@@ -516,13 +627,24 @@ class QLAgentIterative:
         self.logger.info(f"Extracted query: {query_path}")
         
         iteration_result.query_path = query_path
+        self._capture("candidate", iteration=iteration, query_path=str(Path(query_path).resolve()),
+                      sha256=hashlib.sha256(Path(query_path).read_bytes()).hexdigest())
         
         # Update metrics file with query information
         self._update_metrics_with_query(output_dir, iteration, query_path)
         
         try:
             # Test compilation and save output
-            compilation_summary = await compile_query_once(query_path, self.logger)
+            started = time.monotonic()
+            self._capture("analysis_started", name="compile", iteration=iteration)
+            try:
+                compilation_summary = await compile_query_once(query_path, self.logger)
+            finally:
+                self._capture("analysis_timing", name="compile", iteration=iteration,
+                              duration_seconds=time.monotonic() - started)
+            self._capture("compilation", iteration=iteration, query_path=query_path,
+                          sha256=hashlib.sha256(Path(query_path).read_bytes()).hexdigest(),
+                          success="COMPILATION SUCCESS" in compilation_summary)
             iteration_result.compilation_summary = compilation_summary
             
             # Save compilation results
@@ -535,6 +657,8 @@ class QLAgentIterative:
             if "COMPILATION SUCCESS" in compilation_summary:
                 iteration_result.compilation_successful = True
                 
+                started = time.monotonic()
+                self._capture("analysis_started", name="dual_validation", iteration=iteration)
                 execution_summary, vuln_eval, fixed_eval, execution_successful = await run_query_with_evaluation_results(
                     query_path=query_path,
                     vuln_db_path=task.vuln_db_path,
@@ -545,6 +669,8 @@ class QLAgentIterative:
                     logger=self.logger,
                     private_output_dir=self.private_eval_dir,
                 )
+                self._capture("analysis_timing", name="dual_validation", iteration=iteration,
+                              duration_seconds=time.monotonic() - started)
                 iteration_result.execution_summary = execution_summary
                 iteration_result.vulnerable_results = vuln_eval.num_results if vuln_eval else 0
                 iteration_result.fixed_results = fixed_eval.num_results if fixed_eval else 0
@@ -557,6 +683,8 @@ class QLAgentIterative:
                 iteration_result.fixed_num_results = fixed_eval.num_results if fixed_eval else 0
                 iteration_result.vuln_eval_result = vuln_eval if vuln_eval else None
                 iteration_result.fixed_eval_result = fixed_eval if fixed_eval else None
+                self._capture("validation", iteration=iteration, query_path=query_path,
+                              verified=self._is_iteration_successful(iteration_result))
 
                 private_evaluation_path = os.path.join(
                     self.private_eval_dir,
@@ -572,6 +700,8 @@ class QLAgentIterative:
                         f,
                         indent=2,
                     )
+                if not execution_successful:
+                    iteration_result.error = "Both database executions and SARIF evaluations must succeed"
                 
                 # Save execution results 
                 execution_path = os.path.join(output_dir, f"execution_iter_{iteration}.txt")
@@ -595,6 +725,9 @@ class QLAgentIterative:
         
         if not iteration_result.compilation_successful:
             success_reason = "Query compilation failed"
+            success = False
+        elif not iteration_result.success:
+            success_reason = "Both database executions and SARIF evaluations must succeed"
             success = False
         elif iteration_result.vuln_tp_methods <= 0:
             success_reason = "No target methods hit in vulnerable version"
@@ -723,17 +856,20 @@ class QLAgentIterative:
                     phase2_usage = phase2_metrics.get("api_usage", {})
             
             # Parse all Phase 3 iteration metrics
-            for i in range(1, 31):  # Max 30 iterations
-                iter_metrics_path = os.path.join(output_dir, f"phase3_iter_{i}_metrics.json")
+            iteration_metrics = sorted(Path(output_dir).glob("phase3_iter_*_metrics.json"),
+                                       key=lambda path: int(path.name.split("_")[2]))
+            for iter_metrics_path in iteration_metrics:
+                i = int(iter_metrics_path.name.split("_")[2])
                 if os.path.exists(iter_metrics_path):
                     with open(iter_metrics_path, 'r') as f:
                         iter_metrics = json.load(f)
                         iter_usage = iter_metrics.get("api_usage", {})
-                        if iter_usage.get("total_cost_usd", 0) > 0 or iter_usage.get("total_input_tokens", 0) > 0:
+                        if iter_usage:
                             phase3_iterations.append((i, iter_usage))
             
             # Calculate totals
             total_cost = 0.0
+            total_cny = 0.0
             total_reported_cost = 0.0
             total_input_tokens = 0
             total_cache_creation = 0
@@ -744,6 +880,7 @@ class QLAgentIterative:
             for usage in [phase1_usage, phase2_usage] + [iter_data[1] for iter_data in phase3_iterations]:
                 if usage:
                     total_cost += usage.get("total_cost_usd", 0)
+                    total_cny += usage.get("total_cost_cny") or 0.0
                     total_reported_cost += usage.get("reported_cost_usd", 0)
                     total_input_tokens += usage.get("total_input_tokens", 0)
                     total_cache_creation += usage.get("total_cache_creation_tokens", 0)
@@ -755,7 +892,9 @@ class QLAgentIterative:
             # Create summary report
             with open(summary_path, 'w') as f:
                 f.write(f"# Token Usage Summary for {cve_id}\n\n")
-                f.write(f"**Total Cost**: ${total_cost:.6f}\n")
+                f.write(f"**Known Cost (CNY)**: {total_cny:.6f}\n")
+                if total_cost:
+                    f.write(f"**CLI Estimate (USD)**: ${total_cost:.6f}\n")
                 if total_reported_cost and abs(total_reported_cost - total_cost) > 1e-9:
                     f.write(f"**CLI-Reported Cost** (not used): ${total_reported_cost:.6f}\n")
                 if cost_sources:
@@ -769,24 +908,22 @@ class QLAgentIterative:
                 # Phase breakdown
                 f.write("## Breakdown by Phase:\n")
                 if phase1_usage:
-                    f.write(f"- **Phase 1**: ${phase1_usage.get('total_cost_usd', 0):.6f} ({phase1_usage.get('total_input_tokens', 0) + phase1_usage.get('total_cache_read_tokens', 0) + phase1_usage.get('total_output_tokens', 0):,} tokens)\n")
+                    f.write(f"- **Phase 1**: {phase1_usage.get('total_cost_cny')} CNY (known cost)\n")
                 if phase2_usage:
-                    f.write(f"- **Phase 2**: ${phase2_usage.get('total_cost_usd', 0):.6f} ({phase2_usage.get('total_input_tokens', 0) + phase2_usage.get('total_cache_read_tokens', 0) + phase2_usage.get('total_output_tokens', 0):,} tokens)\n")
+                    f.write(f"- **Phase 2**: {phase2_usage.get('total_cost_cny')} CNY (known cost)\n")
                 
                 f.write(f"- **Phase 3 Iterations ({len(phase3_iterations)} iterations)**:\n")
                 for iter_num, iter_usage in phase3_iterations:
                     iter_total_tokens = iter_usage.get('total_input_tokens', 0) + iter_usage.get('total_cache_read_tokens', 0) + iter_usage.get('total_output_tokens', 0)
-                    f.write(f"  - Iteration {iter_num}: ${iter_usage.get('total_cost_usd', 0):.6f} ({iter_total_tokens:,} tokens)\n")
+                    f.write(f"  - Iteration {iter_num}: {iter_usage.get('total_cost_cny')} CNY ({iter_total_tokens:,} tokens)\n")
                 
                 f.write(f"\n## Summary Statistics:\n")
                 f.write(f"- Total phases completed: {1 + (1 if phase2_usage else 0) + len(phase3_iterations)}\n")
                 f.write(f"- Phase 3 iterations: {len(phase3_iterations)}\n")
-                avg_iter_cost = (sum(iter_usage.get('total_cost_usd', 0) for _, iter_usage in phase3_iterations) / len(phase3_iterations)) if phase3_iterations else 0
-                f.write(f"- Average cost per Phase 3 iteration: ${avg_iter_cost:.6f}\n")
 
             
             self.logger.info(f"Created comprehensive cost summary: {summary_path}")
-            self.logger.info(f"Total API cost: ${total_cost:.6f} ({', '.join(sorted(cost_sources)) or 'none'}) "
+            self.logger.info(f"Known API cost: {total_cny:.6f} CNY ({', '.join(sorted(cost_sources)) or 'none'}) "
                              f"across {1 + (1 if phase2_usage else 0) + len(phase3_iterations)} phases")
             
         except Exception as e:
@@ -804,6 +941,7 @@ class QLAgentIterative:
         # Calculate actual token usage from API data in metrics files
         output_dir = result["output_dir"]
         total_cost = 0.0
+        total_cny = 0.0
         total_reported_cost = 0.0
         total_input_tokens = 0
         total_cache_creation_tokens = 0
@@ -821,7 +959,7 @@ class QLAgentIterative:
                         metrics = json.load(f)
                         api_usage = metrics.get("api_usage", {})
 
-                    if api_usage and (api_usage.get("total_cost_usd", 0) > 0 or api_usage.get("total_input_tokens", 0) > 0):
+                    if api_usage:
                         # Extract real API usage data
                         phase_cost = api_usage.get("total_cost_usd", 0)
                         phase_reported_cost = api_usage.get("reported_cost_usd", 0)
@@ -833,6 +971,7 @@ class QLAgentIterative:
 
                         # Accumulate totals
                         total_cost += phase_cost
+                        total_cny += api_usage.get("total_cost_cny") or 0.0
                         total_reported_cost += phase_reported_cost
                         total_input_tokens += phase_input
                         total_cache_creation_tokens += phase_cache_creation
@@ -844,6 +983,7 @@ class QLAgentIterative:
                         # Store phase breakdown
                         phase_tokens[file_name] = {
                             "cost_usd": phase_cost,
+                            "cost_cny": api_usage.get("total_cost_cny"),
                             "reported_cost_usd": phase_reported_cost,
                             "cost_source": api_usage.get("cost_source"),
                             "input_tokens": phase_input,
@@ -873,6 +1013,7 @@ class QLAgentIterative:
                 "collection_name": collection_name,
                 "api_usage_summary": {
                     "total_cost_usd": total_cost,
+                    "known_cost_cny": total_cny,
                     "cli_reported_cost_usd": total_reported_cost,
                     "cost_source": ", ".join(sorted(cost_sources)) if cost_sources else "none",
                     "total_input_tokens": total_input_tokens,
@@ -914,7 +1055,7 @@ class QLAgentIterative:
             json.dump(metadata, f, indent=2)
         
         self.logger.info(f"Saved metadata: {metadata_path}")
-        self.logger.info(f"API cost: ${total_cost:.6f} (source: {', '.join(sorted(cost_sources)) or 'none'}"
+        self.logger.info(f"Known API cost: {total_cny:.6f} CNY (source: {', '.join(sorted(cost_sources)) or 'none'}"
                          + (f", CLI reported ${total_reported_cost:.6f}" if total_reported_cost else "") + ")")
         self.logger.info(f"Total effective tokens: {total_effective_tokens:,} (input: {total_input_tokens:,}, cache: {total_cache_read_tokens:,}, output: {total_output_tokens:,})")
         self.logger.info(f"Completed {result['total_iterations']} iterations")
@@ -955,7 +1096,8 @@ class QLAgentIterativeCLI:
                                    diff_file: str = None, 
                                    output_dir: str = None, max_iteration: int = 10,
                                    cache_phase_output: bool = True,
-                                   model: str = "deepseek-v4.1-flash-itkk") -> bool:
+                                   model: str = "deepseek-v4.1-flash-itkk",
+                                   dataset_source: Optional[str] = None) -> bool:
         
         # Auto-discover paths if not provided
         if not all([vuln_db, fixed_db, diff_file]):
@@ -970,9 +1112,8 @@ class QLAgentIterativeCLI:
                 return False
         
         try:
-            # Diff files are stored byte-for-byte because historical repositories
-            # can contain source files that are not valid UTF-8. Replace only
-            # undecodable bytes when converting the diff to prompt text.
+            # Generated diffs are UTF-8. Tolerate legacy and externally supplied
+            # diffs that may still contain undecodable bytes.
             with open(diff_file, 'r', encoding='utf-8', errors='replace') as f:
                 diff_content = f.read()
         except Exception as e:
@@ -990,6 +1131,8 @@ class QLAgentIterativeCLI:
             model=model,
             ast_cache=AST_CACHE,
             nvd_cache=NVD_CACHE,
+            dataset_source=dataset_source,
+            diff_path=str(Path(diff_file).resolve()),
         )
 
         # Load pre-fetched CVE description for ablation modes that skip Chroma
@@ -1036,6 +1179,7 @@ async def main():
     )
     
     parser.add_argument("--cve-id", required=True, help="CVE identifier")
+    parser.add_argument("--dataset-source", choices=["existing", "chainvul"])
     parser.add_argument("--vuln-db", help="Path to vulnerable CodeQL database")
     parser.add_argument("--fixed-db", help="Path to fixed CodeQL database")
     parser.add_argument("--diff", help="Path to fix commit diff file")
@@ -1044,9 +1188,9 @@ async def main():
                         help="Max iterations (default: 10)")
     parser.add_argument("--cache-phase-output", action="store_true", default=True)
     parser.add_argument("--no-cache-phase-output", dest="cache_phase_output", action="store_false")
-    parser.add_argument("--model", default="deepseek-v4.1-flash-ark",
+    parser.add_argument("--model", default="deepseek-v4.1-flash-261214-ark",
                         choices=["sonnet-4", "sonnet-4.5", "deepseek-v4.1-flash-itkk",
-                                 "gemini-2.5-pro", "gemini-2.5-flash", "gpt-5","deepseek-v4.1-flash-ark-eco","deepseek-v4.1-flash-ark"])
+                                 "gemini-2.5-pro", "gemini-2.5-flash", "gpt-5","deepseek-v4.1-flash-ark-eco","deepseek-v4.1-flash-ark","deepseek-v4.1-flash-261214-ark"])
     parser.add_argument("--agent", default="claude", choices=["claude", "gemini", "codex"],
                         help="Agent backend to use (default: claude)")
     parser.add_argument("--ablation-mode", default="full",
@@ -1054,6 +1198,11 @@ async def main():
                         help="Ablation mode (default: full)")
 
     args = parser.parse_args()
+    capture_path = os.environ.get("QLCODER_CAPTURE_PATH")
+    if capture_path:
+        record(capture_path, "startup", model=args.model, agent_backend=args.agent,
+               ablation_mode=args.ablation_mode, dataset_source=args.dataset_source,
+               max_iteration=args.max_iteration)
 
     cli = QLAgentIterativeCLI(agent_type=args.agent, model=args.model,
                               ablation_mode=args.ablation_mode)
@@ -1064,7 +1213,8 @@ async def main():
         diff_file=args.diff,
         output_dir=args.output_dir,
         max_iteration=args.max_iteration,
-        model=args.model
+        model=args.model,
+        dataset_source=args.dataset_source,
     )
     if not success:
         raise SystemExit(1)

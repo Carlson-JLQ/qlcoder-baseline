@@ -23,6 +23,8 @@ class VulnAnalysisTask:
     cve_workspace_path: Optional[str] = None
     # Controller-owned directory for policies and hidden evaluation artifacts.
     controller_private_dir: Optional[str] = None
+    dataset_source: Optional[str] = None
+    diff_path: Optional[str] = None
 
 @dataclass
 class IterationResult:

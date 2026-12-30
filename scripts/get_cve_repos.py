@@ -302,7 +302,7 @@ def ensure_commits_available(repo_path: str, commit_ids: List[str]) -> bool:
     return True
 
 
-def generate_diff(repo_path: str, vulnerable_commit: str, fix_commit: str) -> Optional[bytes]:
+def generate_diff(repo_path: str, vulnerable_commit: str, fix_commit: str) -> Optional[str]:
     """
     Generate a diff between vulnerable and fixed commits.
 
@@ -312,9 +312,8 @@ def generate_diff(repo_path: str, vulnerable_commit: str, fix_commit: str) -> Op
         fix_commit: SHA of the fix commit
 
     Returns:
-        The raw diff bytes, or None if failed. Git repositories may contain
-        historical files that are not valid UTF-8, so the diff must remain
-        binary-safe until it is written to disk.
+        UTF-8 text with replacement characters for undecodable bytes, or None
+        if Git failed.
     """
     try:
         result = subprocess.run(
@@ -323,7 +322,7 @@ def generate_diff(repo_path: str, vulnerable_commit: str, fix_commit: str) -> Op
             capture_output=True,
             check=True
         )
-        return result.stdout
+        return result.stdout.decode("utf-8", errors="replace")
     except subprocess.CalledProcessError as e:
         error = e.stderr.decode('utf-8', errors='replace') if e.stderr else str(e)
         print(f"  Error generating diff: {error}")
@@ -405,7 +404,7 @@ def process_cve(cve_id: str, cve_info: Dict, force: bool = False) -> bool:
             print(f"  Warning: Empty diff generated")
 
         # Save diff to file
-        with open(diff_file, 'wb') as f:
+        with open(diff_file, 'w', encoding='utf-8', newline='') as f:
             f.write(diff_content)
         print(f"  Saved diff to: {diff_file}")
     else:

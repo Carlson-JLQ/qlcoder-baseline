@@ -11,9 +11,11 @@ from collections import defaultdict
 import re
 import csv
 try:
-    from .config import AST_CACHE, QL_CODER_ROOT_DIR, get_chroma_client
+    from .config import AST_CACHE, CODEQL_PATH, QL_CODER_ROOT_DIR, get_chroma_client
+    from .query_subagents_evaluation import QUERY_TIMEOUT, communicate_with_timeout
 except ImportError:
-    from config import AST_CACHE, QL_CODER_ROOT_DIR, get_chroma_client 
+    from config import AST_CACHE, CODEQL_PATH, QL_CODER_ROOT_DIR, get_chroma_client
+    from query_subagents_evaluation import QUERY_TIMEOUT, communicate_with_timeout
 
 def parse_diff_for_line_changes(diff_content: str) -> Dict[str, Set[int]]:
     """Parse diff to extract changed line numbers per file
@@ -184,7 +186,7 @@ async def run_codeql_query_with_bqrs(query_path: str, database_path: str, output
     bqrs_file = os.path.join(output_dir, f"results_{os.getpid()}.bqrs")
     
     cmd = [
-        "codeql", "query", "run",
+        CODEQL_PATH, "query", "run",
         "--database", database_path,
         "--output", bqrs_file,
         query_path
@@ -199,7 +201,7 @@ async def run_codeql_query_with_bqrs(query_path: str, database_path: str, output
         cwd=QL_CODER_ROOT_DIR # Run from project root where qlpack.yml is
     )
     
-    stdout, stderr = await process.communicate()
+    stdout, stderr = await communicate_with_timeout(process, QUERY_TIMEOUT)
     
     if process.returncode != 0:
         logger.error(f"CodeQL query failed: {stderr.decode()}")
@@ -207,7 +209,7 @@ async def run_codeql_query_with_bqrs(query_path: str, database_path: str, output
     
     # Convert BQRS to CSV (problem format - single result set)
     decode_cmd = [
-        "codeql", "bqrs", "decode",
+        CODEQL_PATH, "bqrs", "decode",
         "--format=csv",
         bqrs_file
     ]
@@ -220,7 +222,7 @@ async def run_codeql_query_with_bqrs(query_path: str, database_path: str, output
         cwd=QL_CODER_ROOT_DIR  # Run from project root where qlpack.yml is
     )
     
-    stdout, stderr = await process.communicate()
+    stdout, stderr = await communicate_with_timeout(process, QUERY_TIMEOUT)
     
     if process.returncode != 0:
         logger.error(f"BQRS decode failed: {stderr.decode()}")
@@ -395,6 +397,7 @@ Note: This is a cached result. Run with --no-cache-phase-output to regenerate.
                 "success": True,
                 "output": comparative_analysis,
                 "cached": True,
+                "cache_id": cache_check['cache_id'],
                 "cache_summary": summary,
                 "changed_lines": summary.get('changed_files', {}),
                 "vuln_nodes": summary.get('vuln_nodes_in_diff', 0),

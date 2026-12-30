@@ -1,0 +1,4 @@
+name: autoql/cwe-164
+version: 0.0.1
+dependencies:
+  codeql/java-all: "7.7.2"
